@@ -1,9 +1,10 @@
 /// <reference types="vite/client" />
-import { app, BrowserWindow, crashReporter, dialog, Menu, shell } from "electron";
-import fs from "fs";
+import { app, BrowserWindow, crashReporter, dialog, ipcMain, Menu, shell } from "electron";
 import path from "path";
 import remote from "@electron/remote/main/index.js";
 import createApp from "@noname/fs";
+import { autoUpdater } from "electron-updater";
+import { migrateLegacyUserData } from "./userData";
 remote.initialize();
 const dirname = path.join(import.meta.dirname, "../");
 createApp({
@@ -24,21 +25,10 @@ app.setAppUserModelId("com.libnoname.noname");
 //防止32位无名杀的乱码
 app.setName("无名杀");
 
-function setPath(path1: any, path2: any) {
-	app.getPath(path1);
-	fs.mkdirSync(path2, { recursive: true });
-	app.setPath(path1, path2);
+const migration = migrateLegacyUserData(path.join(dirname, "Home", "UserData"), app.getPath("userData"));
+if (migration.reason && migration.reason !== "already-migrated" && migration.reason !== "no-legacy-data") {
+	console.warn("Legacy user-data migration was not completed:", migration.reason);
 }
-
-setPath("home", path.join(dirname, "Home"));
-setPath("appData", path.join(dirname, "Home", "AppData"));
-setPath("userData", path.join(dirname, "Home", "UserData"));
-setPath("temp", path.join(dirname, "Home", "Temp"));
-setPath("cache", path.join(dirname, "Home", "Cache"));
-//崩溃转储文件存储的目录
-setPath("crashDumps", path.join(dirname, "Home", "crashDumps"));
-//日志目录
-setPath("logs", path.join(dirname, "Home", "logs"));
 
 //崩溃处理
 crashReporter.start({
@@ -166,8 +156,28 @@ function createMainWindow() {
 	return win;
 }
 
+function publishUpdateStatus(status: string, details: Record<string, unknown> = {}) {
+	for (const window of BrowserWindow.getAllWindows()) window.webContents.send("noname:update-status", { status, ...details });
+}
+
+function configureUpdater() {
+	autoUpdater.autoDownload = false;
+	autoUpdater.autoInstallOnAppQuit = true;
+	autoUpdater.on("checking-for-update", () => publishUpdateStatus("checking"));
+	autoUpdater.on("update-not-available", info => publishUpdateStatus("not-available", { version: info.version }));
+	autoUpdater.on("update-available", info => publishUpdateStatus("available", { version: info.version, releaseName: info.releaseName }));
+	autoUpdater.on("download-progress", progress => publishUpdateStatus("downloading", { percent: Math.round(progress.percent) }));
+	autoUpdater.on("update-downloaded", info => publishUpdateStatus("downloaded", { version: info.version }));
+	autoUpdater.on("error", error => publishUpdateStatus("error", { message: error.message }));
+	ipcMain.handle("noname:update-check", () => autoUpdater.checkForUpdates());
+	ipcMain.handle("noname:update-download", () => autoUpdater.downloadUpdate());
+	ipcMain.handle("noname:update-install", () => autoUpdater.quitAndInstall(false, true));
+}
+
 app.whenReady().then(() => {
+	configureUpdater();
 	createWindow();
+	if (app.isPackaged) void autoUpdater.checkForUpdates().catch(error => publishUpdateStatus("error", { message: error.message }));
 	app.on("activate", () => {
 		if (BrowserWindow.getAllWindows().length === 0) {
 			createWindow();

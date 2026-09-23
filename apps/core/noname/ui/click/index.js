@@ -2829,6 +2829,30 @@ export class Click {
 			if (!_status.enteringroom) {
 				_status.enteringroom = true;
 				_status.enteringroomserver = this.serving;
+				if (this.config?.modern) {
+					game.roomId = this.key;
+					game.modernRoomInvite = true;
+					const recoveryKey = `${lib.configprefix}online_recovery_${encodeURIComponent(_status.ip)}_${this.key}`;
+					let recovery;
+					try {
+						recovery = JSON.parse(localStorage.getItem(recoveryKey) || "null");
+					} catch {
+						recovery = null;
+					}
+					if (recovery?.recoveryToken) {
+						game.sendOnline("room.recover", { roomId: this.key, recoveryToken: recovery.recoveryToken });
+					} else {
+						game.prompt(this.config.requiresPassword ? "请输入房间密码" : "公开房间，点击确定加入", password => {
+							game.sendOnline("room.join", {
+								roomId: this.key,
+								nickname: get.connectNickname(),
+								password: typeof password === "string" ? password : "",
+								role: "player",
+							});
+						});
+					}
+					return;
+				}
 				game.send("server", "enter", this.key, get.connectNickname(), lib.config.connect_avatar);
 			}
 		}

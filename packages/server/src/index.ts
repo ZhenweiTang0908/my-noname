@@ -1,2 +1,2 @@
 export { createServer } from "./server/createServer";
-export type { ServerInstance, ServerOptions } from "./types";
+export type { ServerInstance, ServerLogEntry, ServerLogger, ServerOptions } from "./types";

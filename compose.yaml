@@ -1,0 +1,66 @@
+name: noname-online
+
+services:
+  online:
+    build:
+      context: .
+      target: server
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8082
+      MAX_MESSAGE_BYTES: ${MAX_MESSAGE_BYTES:-262144}
+      MAX_CONNECTIONS_PER_IP: ${MAX_CONNECTIONS_PER_IP:-20}
+      MAX_ROOMS: ${MAX_ROOMS:-100}
+      MAX_PLAYERS_PER_ROOM: ${MAX_PLAYERS_PER_ROOM:-12}
+      MAX_OBSERVERS_PER_ROOM: ${MAX_OBSERVERS_PER_ROOM:-20}
+      MAX_JOIN_ATTEMPTS_PER_WINDOW: ${MAX_JOIN_ATTEMPTS_PER_WINDOW:-120}
+      MAX_JOIN_FAILURES_PER_WINDOW: ${MAX_JOIN_FAILURES_PER_WINDOW:-20}
+      MESSAGE_RATE_WINDOW_MS: ${MESSAGE_RATE_WINDOW_MS:-10000}
+      MAX_MESSAGES_PER_WINDOW: ${MAX_MESSAGES_PER_WINDOW:-100}
+    expose:
+      - "8082"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8082/health/ready').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+  web:
+    build:
+      context: .
+      target: web
+      args:
+        NONAME_BUILD_CHANNEL: ${NONAME_BUILD_CHANNEL:-release}
+        NONAME_BUILD_COMMIT: ${NONAME_BUILD_COMMIT:-container}
+        NONAME_BUILD_TIME: ${NONAME_BUILD_TIME:-unknown}
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN to a public hostname or http://localhost for local use}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL to an operational contact address}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      online:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--spider", "http://127.0.0.1:2015/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  caddy_data:
+  caddy_config:

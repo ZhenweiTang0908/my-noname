@@ -77,7 +77,15 @@ export const startMenu = function (connectMenu) {
 						}
 						config.banned = lib.config["connect_" + active.mode + "_banned"];
 						config.bannedcards = lib.config["connect_" + active.mode + "_bannedcards"];
-						game.send("server", "create", game.onlineKey, get.connectNickname(), lib.config.connect_avatar, config, active.mode);
+						game.prompt("设置房间密码（留空表示公开房间）", password => {
+							game.modernRoomOwner = true;
+							game.sendOnline("room.create", {
+								roomId: game.onlineKey,
+								nickname: get.connectNickname(),
+								password: typeof password === "string" ? password : "",
+								config,
+							});
+						});
 					} else {
 						game.send("server", "create", game.onlineKey, get.connectNickname(), lib.config.connect_avatar);
 					}

@@ -15,7 +15,28 @@ function readPort(): number {
 }
 
 const port = readPort();
-const server = createServer({ port });
+
+function readPositiveInteger(name: string): number | undefined {
+	const raw = process.env[name];
+	if (raw === undefined) return undefined;
+	const value = Number(raw);
+	if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`Invalid ${name}: ${raw}`);
+	return value;
+}
+
+const server = createServer({
+	port,
+	host: process.env.HOST,
+	maxMessageBytes: readPositiveInteger("MAX_MESSAGE_BYTES"),
+	maxConnectionsPerIp: readPositiveInteger("MAX_CONNECTIONS_PER_IP"),
+	maxRooms: readPositiveInteger("MAX_ROOMS"),
+	maxPlayersPerRoom: readPositiveInteger("MAX_PLAYERS_PER_ROOM"),
+	maxObserversPerRoom: readPositiveInteger("MAX_OBSERVERS_PER_ROOM"),
+	maxJoinAttemptsPerWindow: readPositiveInteger("MAX_JOIN_ATTEMPTS_PER_WINDOW"),
+	maxJoinFailuresPerWindow: readPositiveInteger("MAX_JOIN_FAILURES_PER_WINDOW"),
+	messageRateWindowMs: readPositiveInteger("MESSAGE_RATE_WINDOW_MS"),
+	maxMessagesPerWindow: readPositiveInteger("MAX_MESSAGES_PER_WINDOW"),
+});
 
 const stop = async () => {
 	await server.stop();
@@ -27,7 +48,8 @@ process.on("SIGTERM", stop);
 
 async function main() {
 	await server.start();
-	console.log(`Server listening on port ${port}`);
+	const address = server.address();
+	console.log(`Server listening on ${address?.host ?? "unknown"}:${address?.port ?? port}`);
 }
 
 main().catch(error => {

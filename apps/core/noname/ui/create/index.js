@@ -7,6 +7,7 @@ import { optionsMenu } from "./menu/pages/optionsMenu.js";
 import { otherMenu } from "./menu/pages/otherMenu.js";
 import { startMenu } from "./menu/pages/startMenu.js";
 import { Pagination } from "@/util/pagination.js";
+import { createOnlineInvite } from "@/util/online.js";
 
 export class Create {
 	/**
@@ -3670,11 +3671,17 @@ export class Create {
 		ipbar.style.borderRadius = "2px";
 		ipbar.style.position = "relative";
 
-		var button = ui.create.div(".menubutton.large.highlight.connectbutton.connectbutton1.pointerdiv", game.online ? "退出联机" : "开始游戏", ui.window, function () {
+		var buttonText = game.online && game.modernRoomSnapshot ? "准备" : game.online ? "退出联机" : "开始游戏";
+		var button = ui.create.div(".menubutton.large.highlight.connectbutton.connectbutton1.pointerdiv", buttonText, ui.window, function () {
 			if (button.clicked) {
 				return;
 			}
 			if (game.online) {
+				if (game.modernRoomSnapshot && game.modernSeatId) {
+					const seat = game.modernRoomSnapshot.seats.find(current => current.seatId === game.modernSeatId);
+					game.sendOnline("room.ready", { ready: !seat?.ready });
+					return;
+				}
 				if (game.onlinezhu) {
 					game.send("startGame");
 				} else {
@@ -3684,6 +3691,10 @@ export class Create {
 					game.reload();
 				}
 			} else {
+				if (game.modernRoomOwner) {
+					game.sendOnline("room.start.prepare", { operationId: `start-${Date.now()}-${Math.random().toString(36).slice(2)}` });
+					return;
+				}
 				var num = 0;
 				for (var i of game.connectPlayers) {
 					if (!i.nickname && !i.classList.contains("unselectable2")) {
@@ -3706,7 +3717,13 @@ export class Create {
 		});
 
 		var shareButton = ui.create.div(".menubutton.large.highlight.connectbutton.connectbutton2.pointerdiv", "分享房间", ui.window, function () {
-			var text = `无名杀-联机-${lib.translate[get.mode()]}-${game.connectPlayers.filter(p => p.avatar).length}/${game.connectPlayers.filter(p => !p.classList.contains("unselectable2")).length}\n${get.connectNickname()}邀请你加入${game.roomId}房间\n联机地址:${game.ip}\n请先通过游戏内菜单-开始-联机中启用“读取邀请链接”选项`;
+			const siteUrl = globalThis.nonamePublicSiteUrl || (location.protocol === "https:" || location.protocol === "http:" ? location.origin : null);
+			var text;
+			try {
+				text = createOnlineInvite(siteUrl, game.roomId);
+			} catch {
+				text = `无名杀-联机-${lib.translate[get.mode()]}-${game.connectPlayers.filter(p => p.avatar).length}/${game.connectPlayers.filter(p => !p.classList.contains("unselectable2")).length}\n${get.connectNickname()}邀请你加入${game.roomId}房间\n联机地址:${game.ip}`;
+			}
 			window.focus();
 			const fallbackCopyTextToClipboard = function (text) {
 				const textArea = document.createElement("textarea");
@@ -3754,6 +3771,16 @@ export class Create {
 		ui.connectStartButton = button;
 		ui.connectStartBar = bar;
 		ui.connectShareButton = shareButton;
+		const updateReadyButton = event => {
+			if (!document.contains(button)) {
+				window.removeEventListener("noname-online-room", updateReadyButton);
+				return;
+			}
+			if (!game.online || !game.modernSeatId || !ui.connectStartButton) return;
+			const seat = event.detail?.seats?.find(current => current.seatId === game.modernSeatId);
+			if (seat) ui.connectStartButton.textContent = seat.ready ? "取消准备" : "准备";
+		};
+		window.addEventListener("noname-online-room", updateReadyButton);
 	}
 	players(numberOfPlayers) {
 		if (numberOfPlayers === 0) {

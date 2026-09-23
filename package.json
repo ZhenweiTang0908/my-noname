@@ -9,6 +9,8 @@
         "serve": "pnpm -F @noname/fs dev --dirname=../../dist",
         "start": "pnpm build && pnpm serve",
         "generateTestPack": "pnpm build && tsx scripts/generateTestPack.ts",
+        "test:release": "tsx --test scripts/releaseManifest.test.ts",
+        "test:load": "pnpm -F @noname/server test:load",
         "lint": "pnpm -r lint"
     },
     "devDependencies": {

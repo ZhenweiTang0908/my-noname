@@ -1,0 +1,11 @@
+{
+  "name": "@noname/protocol",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "lint": "pnpm eslint src/**"
+  }
+}

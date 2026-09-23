@@ -1,0 +1,26 @@
+{
+	email {$ACME_EMAIL}
+	admin off
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	handle /ws {
+		reverse_proxy online:8082
+	}
+
+	handle /health/* {
+		reverse_proxy online:8082
+	}
+
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}
+
+:2015 {
+	respond /healthz 200
+}

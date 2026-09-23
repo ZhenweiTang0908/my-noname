@@ -9,6 +9,7 @@
  * @typedef { InstanceType<typeof lib.element.Control> } Control
  */
 import { ai, get, game, _status, ui } from "noname";
+import { PROTOCOL_CURRENT, PROTOCOL_MAX_SUPPORTED, PROTOCOL_MIN_SUPPORTED } from "@noname/protocol";
 import { LibInit } from "./init/index.js";
 import { Announce } from "./announce/index.js";
 import { experimental } from "./experimental/index.js";
@@ -10688,7 +10689,7 @@ export class Library {
 
 	experimental = experimental;
 
-	element = {
+		element = {
 		content: Element.Content,
 		Player: Element.Player,
 		Card: Element.Card,
@@ -10702,6 +10703,30 @@ export class Library {
 		Character: Element.Character,
 		ws: {
 			onopen: function () {
+				const platform = lib.node
+					? typeof process !== "undefined" && process.platform === "darwin"
+						? process.arch === "arm64"
+							? "macos-arm64"
+							: "macos-x64"
+						: typeof process !== "undefined" && process.platform === "win32"
+							? "windows"
+							: "linux"
+					: "web";
+				this.send(
+					JSON.stringify({
+						type: "hello",
+						requestId: `hello-${Date.now()}`,
+						payload: {
+							protocol: { current: PROTOCOL_CURRENT, min: PROTOCOL_MIN_SUPPORTED, max: PROTOCOL_MAX_SUPPORTED },
+							platform,
+							content: {
+								version: lib.version,
+								buildHash: lib.buildInfo?.commit || "development",
+								extensionsEnabled: false,
+							},
+						},
+					})
+				);
 				if (_status.connectCallback) {
 					_status.connectCallback(true);
 					delete _status.connectCallback;
@@ -10715,6 +10740,111 @@ export class Library {
 				var message;
 				try {
 					message = JSON.parse(messageevent.data);
+					if (message && !Array.isArray(message) && typeof message.type === "string") {
+						if (message.type === "welcome") {
+							_status.onlineProtocol = message.payload?.protocol;
+							game.sendOnline("room.list");
+							return;
+						}
+						if (message.type === "error") {
+							console.warn("联机协议错误", message.payload?.code, message.payload?.message);
+							const code = message.payload?.code;
+							if (code === "protocol_mismatch") {
+								const serverRange = message.payload?.details?.server;
+								alert(
+									`联机协议不兼容，无法加入房间\n本机协议：${PROTOCOL_CURRENT}\n服务器支持：${serverRange?.min ?? "?"} - ${serverRange?.max ?? "?"}\n请更新客户端或连接到兼容的服务器。`
+								);
+							} else if (code === "authentication_failed") {
+								alert("房间密码或恢复身份无效");
+							} else if (code === "handshake_required" || code === "invalid_message") {
+								console.warn("联机消息被服务器拒绝：", message.payload?.message);
+							} else if (code) {
+								alert(`联机操作失败：${message.payload?.message ?? code}`);
+							}
+							return;
+						}
+						const roomPayload = message.payload || {};
+						if (message.type === "room.list.result" && Array.isArray(roomPayload.rooms)) {
+							const list = roomPayload.rooms.map(room => [
+								room.ownerNickname,
+								"",
+								{ ...room.config, modern: true, requiresPassword: room.requiresPassword },
+								room.players,
+								room.roomId,
+							]);
+							lib.message.client.updaterooms([...(game.legacyRoomList || []), ...list], []);
+							return;
+						}
+						const snapshot = roomPayload.snapshot || (message.type === "room.snapshot" ? roomPayload : null);
+						if (snapshot?.roomId) {
+							game.modernRoomSnapshot = snapshot;
+							game.roomId = snapshot.roomId;
+							if (roomPayload.seatId) game.modernSeatId = roomPayload.seatId;
+							window.dispatchEvent(new CustomEvent("noname-online-room", { detail: snapshot }));
+							if (snapshot.state === "closed") {
+								alert("房主已离线，房间结束");
+								game.saveConfig("tmp_owner_roomId");
+								game.saveConfig("tmp_user_roomId");
+								game.saveConfig("reconnect_info");
+								game.reload();
+								return;
+							}
+						}
+						if (message.type === "room.seat" && roomPayload.connectionId && roomPayload.seatId) {
+							game.modernSeatByConnection = game.modernSeatByConnection || {};
+							game.modernSeatByConnection[roomPayload.connectionId] = roomPayload.seatId;
+							return;
+						}
+						if (message.type === "room.removed") {
+							alert("你已被房主移出房间");
+							game.saveConfig("tmp_owner_roomId");
+							game.saveConfig("tmp_user_roomId");
+							game.saveConfig("reconnect_info");
+							game.reload();
+							return;
+						}
+						if (message.type === "room.recover.result" && roomPayload.gamePlayerId) {
+							game.onlineID = roomPayload.gamePlayerId;
+						}
+						if (roomPayload.recoveryToken && snapshot?.roomId) {
+							localStorage.setItem(
+								`${lib.configprefix}online_recovery_${encodeURIComponent(_status.ip)}_${snapshot.roomId}`,
+								JSON.stringify({ roomId: snapshot.roomId, seatId: roomPayload.seatId, recoveryToken: roomPayload.recoveryToken })
+							);
+						}
+						if (message.type === "room.recovery" && game.roomId && roomPayload.recoveryToken) {
+							const key = `${lib.configprefix}online_recovery_${encodeURIComponent(_status.ip)}_${game.roomId}`;
+							const saved = JSON.parse(localStorage.getItem(key) || "{}");
+							localStorage.setItem(key, JSON.stringify({ ...saved, roomId: game.roomId, recoveryToken: roomPayload.recoveryToken }));
+							return;
+						}
+						if (message.type === "room.create.result" && snapshot) {
+							game.online = false;
+							game.onlineroom = true;
+							lib.node = {};
+							game.switchMode(lib.configOL.mode);
+							ui.create.connecting(true);
+							return;
+						}
+						if (message.type === "room.start.prepare.result" && snapshot?.state === "start-pending" && game.modernRoomOwner) {
+							const players = snapshot.seats.filter(seat => seat.role === "player");
+							const bindings = {};
+							for (let index = 0; index < players.length; index++) {
+								bindings[players[index].seatId] = game.connectPlayers?.[index]?.playerid || `player-${index}`;
+							}
+							game.sendOnline("room.start.commit", { operationId: snapshot.pendingStart.operationId, seatBindings: bindings });
+							return;
+						}
+						if (message.type === "room.start.commit.result" && snapshot?.state === "playing" && game.modernRoomOwner) {
+							game.resume();
+							return;
+						}
+						if (message.type === "room.replaced") {
+							alert("此座位已在新的连接中恢复");
+							return;
+						}
+						if (message.type.startsWith("room.")) return;
+					}
 					if (!Array.isArray(message) || typeof lib.message.client[message[0]] !== "function") {
 						throw new Error("err");
 					}
@@ -12468,6 +12598,8 @@ export class Library {
 			 */
 			reinited() {
 				this.inited = true;
+				const seatId = game.modernSeatByConnection?.[this.id];
+				if (seatId && game.modernRoomSnapshot) game.sendOnline("room.recover.confirm", { seatId });
 			},
 			/**
 			 * @this {import("./element/client.js").Client}
@@ -12846,6 +12978,7 @@ export class Library {
 				ui.create.connecting(true);
 			},
 			roomlist: function (list, events, clients, wsid) {
+				game.legacyRoomList = list;
 				game.send("server", "key", [game.onlineKey, lib.version]);
 				game.online = true;
 				game.onlinehall = true;
@@ -12966,6 +13099,31 @@ export class Library {
 					}
 
 					if (typeof game.roomId == "string") {
+						if (game.modernRoomInvite) {
+							ui.create.connecting();
+							const recoveryKey = `${lib.configprefix}online_recovery_${encodeURIComponent(_status.ip)}_${game.roomId}`;
+							let recovery;
+							try {
+								recovery = JSON.parse(localStorage.getItem(recoveryKey) || "null");
+							} catch {
+								recovery = null;
+							}
+							if (recovery?.recoveryToken) {
+								game.sendOnline("room.recover", { roomId: game.roomId, recoveryToken: recovery.recoveryToken });
+							} else {
+								game.prompt("请输入房间密码（公开房间请留空）", password => {
+									game.sendOnline("room.join", {
+										roomId: game.roomId,
+										nickname: get.connectNickname(),
+										password: typeof password === "string" ? password : "",
+										role: "player",
+									});
+								});
+							}
+							delete game.modernRoomInvite;
+							lib.init.onfree();
+							return;
+						}
 						var room = findRoom(game.roomId);
 						if (game.roomIdServer && room && (room.serving || !room.version)) {
 							console.log();

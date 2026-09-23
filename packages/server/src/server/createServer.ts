@@ -1,7 +1,21 @@
 import type { IncomingMessage } from "node:http";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import {
+	DEFAULT_LIMITS,
+	SERVER_PROTOCOL,
+	parseClientEnvelope,
+	parseClientHello,
+	protocolError,
+	rangesOverlap,
+	serverEnvelope,
+	type ClientHelloPayload,
+	type ServerErrorPayload,
+} from "@noname/protocol";
 import { WebSocket, WebSocketServer } from "ws";
 
 import type { ServerInstance, ServerOptions } from "../types";
+import { ModernRoomService, type RoomResult, type RoomSnapshot } from "./modernRooms";
 
 interface Client extends WebSocket {
 	wsid: string;
@@ -16,6 +30,10 @@ interface Client extends WebSocket {
 	beat?: boolean;
 	keyCheck?: NodeJS.Timeout;
 	heartbeat?: NodeJS.Timeout;
+	protocolMode?: "modern" | "legacy";
+	hello?: ClientHelloPayload;
+	rateWindowStartedAt?: number;
+	rateWindowMessages?: number;
 }
 
 interface Room {
@@ -39,9 +57,36 @@ interface EventItem {
 
 export function createServer(options: ServerOptions = {}): ServerInstance {
 	const port = options.port ?? 8082;
+	const host = options.host ?? "0.0.0.0";
+	const limits = {
+		maxMessageBytes: options.maxMessageBytes ?? DEFAULT_LIMITS.maxMessageBytes,
+		maxConnectionsPerIp: options.maxConnectionsPerIp ?? DEFAULT_LIMITS.maxConnectionsPerIp,
+		maxRooms: options.maxRooms ?? DEFAULT_LIMITS.maxRooms,
+		maxPlayersPerRoom: options.maxPlayersPerRoom ?? DEFAULT_LIMITS.maxPlayersPerRoom,
+		maxObserversPerRoom: options.maxObserversPerRoom ?? DEFAULT_LIMITS.maxObserversPerRoom,
+		maxJoinAttemptsPerWindow: options.maxJoinAttemptsPerWindow ?? DEFAULT_LIMITS.maxJoinAttemptsPerWindow,
+		maxJoinFailuresPerWindow: options.maxJoinFailuresPerWindow ?? DEFAULT_LIMITS.maxJoinFailuresPerWindow,
+		messageRateWindowMs: options.messageRateWindowMs ?? DEFAULT_LIMITS.messageRateWindowMs,
+		maxMessagesPerWindow: options.maxMessagesPerWindow ?? DEFAULT_LIMITS.maxMessagesPerWindow,
+	};
+	const logger =
+		options.logger ??
+		(entry => {
+			const output = JSON.stringify(entry);
+			if (entry.level === "error") console.error(output);
+			else if (entry.level === "warn") console.warn(output);
+			else console.log(output);
+		});
 
 	const clients = new Map<string, Client>();
 	const rooms = new Map<string, Room>();
+	const modernRooms = new ModernRoomService({
+		maxRooms: limits.maxRooms,
+		maxPlayers: limits.maxPlayersPerRoom,
+		maxObservers: limits.maxObserversPerRoom,
+		maxJoinAttemptsPerWindow: limits.maxJoinAttemptsPerWindow,
+		maxJoinFailuresPerWindow: limits.maxJoinFailuresPerWindow,
+	});
 	const events: EventItem[] = [];
 
 	const bannedKeys = new Set<string>();
@@ -49,10 +94,40 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
 	const bannedKeyWords: string[] = [];
 
 	let wss: WebSocketServer | undefined;
+	let httpServer: HttpServer | undefined;
+	let roomLeaseSweep: NodeJS.Timeout | undefined;
+	let ready = false;
+
+	const log = (level: "info" | "warn" | "error", event: string, fields: Omit<Parameters<typeof logger>[0], "time" | "level" | "event"> = {}) => {
+		logger({ time: new Date().toISOString(), level, event, ...fields });
+	};
 
 	const clearClientTimers = (client: Client) => {
 		clearTimeout(client.keyCheck);
 		clearInterval(client.heartbeat);
+	};
+
+	const sendEnvelope = (client: Client, type: string, payload: unknown, requestId?: string) => {
+		try {
+			client.send(JSON.stringify(serverEnvelope(type, payload, requestId)));
+		} catch {
+			client.close();
+		}
+	};
+
+	const sendProtocolError = (client: Client, error: ServerErrorPayload, requestId?: string) => {
+		sendEnvelope(client, "error", error, requestId);
+		log("warn", "protocol_rejected", { connectionId: client.wsid, code: error.code, message: error.message });
+	};
+
+	const checkRateLimit = (client: Client): boolean => {
+		const now = Date.now();
+		if (!client.rateWindowStartedAt || now - client.rateWindowStartedAt >= limits.messageRateWindowMs) {
+			client.rateWindowStartedAt = now;
+			client.rateWindowMessages = 0;
+		}
+		client.rateWindowMessages = (client.rateWindowMessages ?? 0) + 1;
+		return client.rateWindowMessages <= limits.maxMessagesPerWindow;
 	};
 
 	const util = {
@@ -151,6 +226,9 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
 	const handlers: Record<string, (client: Client, ...args: any[]) => void> = {
 		create(client: Client, key: string, nickname: string, avatar: string, config: any, mode: string) {
 			if (client.onlineKey !== key) return;
+			if (!rooms.has(key) && rooms.size >= limits.maxRooms) {
+				return util.sendl(client, "denied", "capacity");
+			}
 
 			client.nickname = util.nickname(nickname);
 			client.avatar = avatar;
@@ -290,6 +368,160 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
 		},
 	};
 
+	const broadcastModernRoom = (snapshot: RoomSnapshot) => {
+		for (const connectionId of modernRooms.connectionIds(snapshot.roomId)) {
+			const target = clients.get(connectionId);
+			if (target) sendEnvelope(target, "room.snapshot", snapshot);
+		}
+	};
+
+	const sendRoomResult = (client: Client, responseType: string, result: RoomResult, requestId?: string) => {
+		if (result.error) sendProtocolError(client, result.error, requestId);
+		else {
+			sendEnvelope(
+				client,
+				responseType,
+					{ seatId: result.seatId, recoveryToken: result.recoveryToken, gamePlayerId: result.gamePlayerId, snapshot: result.snapshot },
+				requestId
+			);
+			for (const credential of result.rotatedCredentials ?? []) {
+				const target = clients.get(credential.connectionId);
+				if (target) sendEnvelope(target, "room.recovery", { recoveryToken: credential.recoveryToken, reason: "game-start" });
+			}
+			if (result.snapshot) broadcastModernRoom(result.snapshot);
+		}
+		if (result.replacedConnectionId) {
+			const replaced = clients.get(result.replacedConnectionId);
+			if (replaced) {
+				sendEnvelope(replaced, "room.replaced", { reason: "newer-recovery" });
+				replaced.close(1008, "connection replaced");
+			}
+		}
+		if (result.kickedConnectionId) {
+			const removed = clients.get(result.kickedConnectionId);
+			if (removed) {
+				sendEnvelope(removed, "room.removed", { reason: "removed-by-owner" });
+				removed.close(1008, "removed by room owner");
+			}
+		}
+		if (result.closeConnection) setTimeout(() => client.close(1008, "authentication failed"), 100);
+	};
+
+	const attachModernRelay = (client: Client, result: RoomResult) => {
+		if (!result.snapshot || !result.seatId || result.seatId === result.snapshot.ownerSeatId) return;
+		const ownerConnectionId = modernRooms.ownerConnectionId(result.snapshot.roomId);
+		const owner = ownerConnectionId ? clients.get(ownerConnectionId) : undefined;
+		if (!owner) return;
+		client.owner = owner;
+		util.sendl(owner, "onconnection", client.wsid);
+		sendEnvelope(owner, "room.seat", { connectionId: client.wsid, seatId: result.seatId });
+	};
+
+	const handleModernMessage = async (client: Client, parsed: unknown): Promise<void> => {
+		const result = parseClientEnvelope(parsed);
+		if (result.error) {
+			sendProtocolError(client, result.error);
+			return;
+		}
+		const envelope = result.envelope!;
+		if (envelope.type === "hello") {
+			const hello = parseClientHello(envelope.payload);
+			if (hello.error) {
+				sendProtocolError(client, hello.error, envelope.requestId);
+				return;
+			}
+			if (!rangesOverlap(hello.value!.protocol, SERVER_PROTOCOL)) {
+				sendProtocolError(
+					client,
+					protocolError("protocol_mismatch", "Client and server protocol ranges do not overlap", false, {
+						client: hello.value!.protocol,
+						server: SERVER_PROTOCOL,
+					}),
+					envelope.requestId
+				);
+				return;
+			}
+			client.protocolMode = "modern";
+			client.hello = hello.value;
+			clearTimeout(client.keyCheck);
+			sendEnvelope(client, "welcome", { connectionId: client.wsid, protocol: SERVER_PROTOCOL, legacy: false }, envelope.requestId);
+			log("info", "protocol_ready", { connectionId: client.wsid });
+			return;
+		}
+		if (client.protocolMode !== "modern") {
+			sendProtocolError(client, protocolError("handshake_required", "Send a compatible hello message first"), envelope.requestId);
+			return;
+		}
+		if (envelope.type === "ping") {
+			sendEnvelope(client, "pong", { time: Date.now() }, envelope.requestId);
+			return;
+		}
+		const modernClient = { connectionId: client.wsid, ip: client.clientIp };
+		if (envelope.type === "room.list") {
+			sendEnvelope(client, "room.list.result", { rooms: modernRooms.list() }, envelope.requestId);
+			return;
+		}
+		if (envelope.type === "room.create") {
+			sendRoomResult(client, "room.create.result", await modernRooms.create(modernClient, envelope.payload), envelope.requestId);
+			return;
+		}
+		if (envelope.type === "room.join") {
+			const roomResult = await modernRooms.join(modernClient, envelope.payload);
+			attachModernRelay(client, roomResult);
+			sendRoomResult(client, "room.join.result", roomResult, envelope.requestId);
+			return;
+		}
+		if (envelope.type === "room.recover") {
+			const roomResult = modernRooms.recover(modernClient, envelope.payload);
+			// The recovered client must learn its seat before the host relays game state to it.
+			sendRoomResult(client, "room.recover.result", roomResult, envelope.requestId);
+			attachModernRelay(client, roomResult);
+			return;
+		}
+		if (envelope.type === "room.recover.confirm") {
+			const seatId = typeof envelope.payload === "object" && envelope.payload !== null ? (envelope.payload as { seatId?: unknown }).seatId : undefined;
+			sendRoomResult(client, "room.recover.confirm.result", modernRooms.confirmResume(modernClient, seatId), envelope.requestId);
+			return;
+		}
+		if (envelope.type === "room.kick") {
+			const seatId = typeof envelope.payload === "object" && envelope.payload !== null ? (envelope.payload as { seatId?: unknown }).seatId : undefined;
+			sendRoomResult(client, "room.kick.result", modernRooms.kick(modernClient, seatId), envelope.requestId);
+			return;
+		}
+		if (envelope.type === "room.ready") {
+			const ready = typeof envelope.payload === "object" && envelope.payload !== null ? (envelope.payload as { ready?: unknown }).ready : undefined;
+			sendRoomResult(client, "room.ready.result", modernRooms.setReady(modernClient, ready), envelope.requestId);
+			return;
+		}
+		if (envelope.type === "room.config") {
+			sendRoomResult(client, "room.config.result", modernRooms.updateConfig(modernClient, envelope.payload), envelope.requestId);
+			return;
+		}
+		if (envelope.type === "room.start.prepare") {
+			const operationId =
+				typeof envelope.payload === "object" && envelope.payload !== null ? (envelope.payload as { operationId?: unknown }).operationId : undefined;
+			sendRoomResult(client, "room.start.prepare.result", modernRooms.prepareStart(modernClient, operationId), envelope.requestId);
+			return;
+		}
+		if (envelope.type === "room.start.commit") {
+			sendRoomResult(client, "room.start.commit.result", modernRooms.commitStart(modernClient, envelope.payload), envelope.requestId);
+			return;
+		}
+		if (envelope.type === "room.start.abort") {
+			const operationId =
+				typeof envelope.payload === "object" && envelope.payload !== null ? (envelope.payload as { operationId?: unknown }).operationId : undefined;
+			sendRoomResult(client, "room.start.abort.result", modernRooms.abortStart(modernClient, operationId), envelope.requestId);
+			return;
+		}
+		if (envelope.type === "room.finish") {
+			const operationId =
+				typeof envelope.payload === "object" && envelope.payload !== null ? (envelope.payload as { operationId?: unknown }).operationId : undefined;
+			sendRoomResult(client, "room.finish.result", modernRooms.finish(modernClient, operationId), envelope.requestId);
+			return;
+		}
+		sendProtocolError(client, protocolError("invalid_message", `Unknown message type: ${envelope.type}`), envelope.requestId);
+	};
+
 	const handleConnection = (ws: WebSocket, req: IncomingMessage) => {
 		const client = ws as Client;
 		const ip = req.socket.remoteAddress ?? "";
@@ -299,10 +531,17 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
 			util.sendl(client, "denied", "banned");
 			return setTimeout(() => ws.close(), 500);
 		}
+		const ipConnections = [...clients.values()].filter(existing => existing.clientIp === ip).length;
+		if (ipConnections >= limits.maxConnectionsPerIp) {
+			sendEnvelope(client, "error", protocolError("capacity_exceeded", "Too many connections from this address", true));
+			log("warn", "connection_rejected", { code: "ip_capacity" });
+			return setTimeout(() => ws.close(1008, "connection limit"), 100);
+		}
 
 		client.wsid = util.newId();
 		client.clientIp = ip;
 		clients.set(client.wsid, client);
+		log("info", "connection_opened", { connectionId: client.wsid });
 
 		client.keyCheck = setTimeout(() => {
 			util.sendl(client, "denied", "key");
@@ -324,30 +563,52 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
 			} catch {
 				client.close();
 			}
-		}, 60000);
+		}, 10_000);
+
+		client.on("error", error => {
+			const code = "code" in error && typeof error.code === "string" ? error.code : "websocket_error";
+			log("warn", "websocket_error", {
+				connectionId: client.wsid,
+				code,
+				message: "WebSocket connection error",
+			});
+		});
 
 		// message handler
 		client.on("message", msg => {
+			if (!checkRateLimit(client)) {
+				sendProtocolError(client, protocolError("rate_limited", "Message rate limit exceeded", true));
+				client.close(1008, "rate limit");
+				return;
+			}
 			const raw = msg.toString();
 			if (raw === "heartbeat") {
 				client.beat = false;
 				return;
 			}
 
-			// forward from slave to owner
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(raw);
+			} catch {
+				sendProtocolError(client, protocolError("invalid_message", "Message must be valid JSON"));
+				return;
+			}
+			if (!Array.isArray(parsed)) {
+				void handleModernMessage(client, parsed).catch(() => {
+					sendProtocolError(client, protocolError("internal_error", "Unable to process message", true));
+					log("error", "modern_message_failed", { connectionId: client.wsid, code: "internal_error" });
+				});
+				return;
+			}
+
+			// Legacy game messages still travel through the authoritative host.
 			if (client.owner) {
 				util.sendl(client.owner, "onmessage", client.wsid, raw);
 				return;
 			}
-
-			let arr: any[];
-			try {
-				arr = JSON.parse(raw);
-				if (!Array.isArray(arr)) throw new Error();
-			} catch {
-				util.sendl(client, "denied", "banned");
-				return;
-			}
+			client.protocolMode ??= "legacy";
+			const arr = parsed;
 
 			if (arr.shift() !== "server") return;
 
@@ -361,6 +622,8 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
 		// disconnect handler
 		client.on("close", () => {
 			clearClientTimers(client);
+			const modernSnapshot = modernRooms.disconnect(client.wsid);
+			if (modernSnapshot) broadcastModernRoom(modernSnapshot);
 
 			// remove rooms owned by this client
 			rooms.forEach((room, key) => {
@@ -379,6 +642,7 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
 			if (client.owner) util.sendl(client.owner, "onclose", client.wsid);
 
 			clients.delete(client.wsid);
+			log("info", "connection_closed", { connectionId: client.wsid });
 
 			if (client.room) util.updateRooms();
 			else util.updateClients();
@@ -387,34 +651,70 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
 
 	return {
 		start() {
-			if (wss) return Promise.resolve();
+			if (wss || httpServer) return Promise.resolve();
 
 			return new Promise<void>((resolve, reject) => {
-				const server = new WebSocketServer({ port });
+				const server = createHttpServer((req, res) => {
+					if (req.method === "GET" && req.url === "/health/live") {
+						res.writeHead(200, { "content-type": "application/json" });
+						res.end(JSON.stringify({ status: "ok" }));
+						return;
+					}
+					if (req.method === "GET" && req.url === "/health/ready") {
+						res.writeHead(ready ? 200 : 503, { "content-type": "application/json" });
+						res.end(JSON.stringify({ status: ready ? "ready" : "starting", websocket: ready }));
+						return;
+					}
+					res.writeHead(404).end();
+				});
+				const webSocketServer = new WebSocketServer({ noServer: true, maxPayload: limits.maxMessageBytes });
 
 				const handleError = (error: Error) => {
 					server.off("listening", handleListening);
-					server.off("connection", handleConnection);
+					ready = false;
+					webSocketServer.close();
+					httpServer = undefined;
 					wss = undefined;
 					reject(error);
 				};
 				const handleListening = () => {
 					server.off("error", handleError);
+					ready = true;
+					log("info", "server_ready");
 					resolve();
 				};
 
 				server.once("error", handleError);
 				server.once("listening", handleListening);
-				server.on("connection", handleConnection);
-				wss = server;
+				server.on("upgrade", (req, socket, head) => {
+					const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+					if (pathname !== "/" && pathname !== "/ws") {
+						socket.destroy();
+						return;
+					}
+					webSocketServer.handleUpgrade(req, socket, head, upgraded => webSocketServer.emit("connection", upgraded, req));
+				});
+				webSocketServer.on("connection", handleConnection);
+				roomLeaseSweep = setInterval(() => {
+					for (const snapshot of modernRooms.expireDisconnected()) broadcastModernRoom(snapshot);
+				}, 5_000);
+				roomLeaseSweep.unref();
+				httpServer = server;
+				wss = webSocketServer;
+				server.listen(port, host);
 			});
 		},
 
 		stop() {
-			if (!wss) return Promise.resolve();
+			if (!wss && !httpServer) return Promise.resolve();
 
-			const server = wss;
+			const webSocketServer = wss;
+			const server = httpServer;
+			ready = false;
+			clearInterval(roomLeaseSweep);
+			roomLeaseSweep = undefined;
 			wss = undefined;
+			httpServer = undefined;
 
 			const curClients = [...clients];
 			for (const [_, client] of curClients) {
@@ -423,11 +723,19 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
 			}
 
 			return new Promise<void>((resolve, reject) => {
+				webSocketServer?.close();
+				if (!server) return resolve();
 				server.close(error => {
 					if (error) reject(error);
 					else resolve();
 				});
 			});
+		},
+
+		address() {
+			const current = httpServer?.address();
+			if (!current || typeof current === "string") return undefined;
+			return { host: (current as AddressInfo).address, port: (current as AddressInfo).port };
 		},
 	};
 }

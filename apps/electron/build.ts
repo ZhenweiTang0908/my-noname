@@ -7,6 +7,7 @@ async function main(targets: PackagerOptions["targets"], config: Partial<Configu
 			asar: false,
 			appId: "com.libnoname.noname",
 			productName: "noname",
+			publish: [{ provider: "github", owner: "libnoname", repo: "noname", releaseType: "release" }],
 			directories: {
 				output: "../../output",
 			},
@@ -32,7 +33,7 @@ switch (process.argv[2]) {
 	case "win":
 		main(Platform.WINDOWS.createTarget("nsis", Arch.x64), {
 			win: {
-				verifyUpdateCodeSignature: false,
+				verifyUpdateCodeSignature: true,
 				icon: "noname.ico",
 			},
 			nsis: {
@@ -45,9 +46,11 @@ switch (process.argv[2]) {
 		main(Platform.LINUX.createTarget("AppImage", Arch.x64));
 		break;
 	case "macos":
-		main(Platform.MAC.createTarget("dmg", Arch.arm64, Arch.x64), {
+		main(Platform.MAC.createTarget("dmg", ...(process.argv[3] === "x64" ? [Arch.x64] : process.argv[3] === "arm64" ? [Arch.arm64] : [Arch.arm64, Arch.x64])), {
 			mac: {
-				identity: null,
+				hardenedRuntime: true,
+				gatekeeperAssess: false,
+				notarize: true,
 			},
 		});
 		break;

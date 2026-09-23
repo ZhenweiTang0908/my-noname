@@ -2,6 +2,7 @@ import { lib, game, get, _status, ui, ai } from "noname";
 import { boot } from "@/init/index.js";
 import { userAgentLowerCase, device } from "@/util/index.js";
 import { loadBuildInfo } from "@/util/meta.js";
+import { startWebVersionCheck } from "@/util/version-check.js";
 import "core-js-bundle";
 // 保证打包时存在(importmap)
 import "vue/dist/vue.esm-browser.js";
@@ -49,6 +50,18 @@ https://www.gnu.org/licenses/gpl-3.0.html
 		}
 
 		await boot();
+		if (typeof (globalThis as any).nonameUpdater === "undefined") {
+			startWebVersionCheck({
+				currentVersion: lib.version,
+				manifestUrl:
+					(globalThis as any).nonameReleaseManifestUrl ||
+					"https://github.com/libnoname/noname/releases/latest/download/release-manifest.json",
+				isInGame: () => Boolean(_status.connectMode && !_status.over),
+				onAvailable: ({ version }: { version: string }) => {
+					if (confirm(`发现网页新版本 ${version}，现在刷新吗？`)) location.reload();
+				},
+			});
+		}
 	} catch (e) {
 		console.error(e);
 		alert(`《无名杀》加载内容失败

@@ -123,6 +123,9 @@ jobs:
     env:
       NONAME_BUILD_CHANNEL: release
       NONAME_BUILD_COMMIT: ${{ github.sha }}
+      VITE_NONAME_PUBLIC_SITE_URL: ${{ vars.NONAME_PUBLIC_SITE_URL }}
+      CSC_LINK: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+      CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
 
     steps:
       - name: Checkout repository
@@ -148,6 +151,13 @@ jobs:
         run: |
           VER="${GITHUB_REF_NAME#v}"
           echo "VER=$VER" >> "$GITHUB_ENV"
+
+      - name: Require Windows signing credentials
+        shell: bash
+        run: |
+          : "${CSC_LINK:?Missing WINDOWS_CERTIFICATE_BASE64}"
+          : "${CSC_KEY_PASSWORD:?Missing WINDOWS_CERTIFICATE_PASSWORD}"
+          : "${VITE_NONAME_PUBLIC_SITE_URL:?Missing repository variable NONAME_PUBLIC_SITE_URL}"
 
       - name: Build Windows installer
         shell: bash
@@ -253,12 +263,136 @@ jobs:
             release/noname.android.apk.sha256 \
             --clobber
 
+      - name: Preserve Windows artifact for manifest aggregation
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-windows-x64
+          path: release/noname.Setup.${{ env.VER }}.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS ${{ matrix.arch }}
+    needs: create-release
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    env:
+      NONAME_BUILD_CHANNEL: release
+      NONAME_BUILD_COMMIT: ${{ github.sha }}
+      VITE_NONAME_PUBLIC_SITE_URL: ${{ vars.NONAME_PUBLIC_SITE_URL }}
+      CSC_LINK: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+      CSC_KEY_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v5
+        with:
+          version: 10
+          run_install: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Require signing and notarization credentials
+        shell: bash
+        run: |
+          : "${CSC_LINK:?Missing MACOS_CERTIFICATE_BASE64}"
+          : "${CSC_KEY_PASSWORD:?Missing MACOS_CERTIFICATE_PASSWORD}"
+          : "${APPLE_ID:?Missing APPLE_ID}"
+          : "${APPLE_APP_SPECIFIC_PASSWORD:?Missing APPLE_APP_SPECIFIC_PASSWORD}"
+          : "${APPLE_TEAM_ID:?Missing APPLE_TEAM_ID}"
+          : "${VITE_NONAME_PUBLIC_SITE_URL:?Missing repository variable NONAME_PUBLIC_SITE_URL}"
+
+      - name: Build signed and notarized macOS installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          pnpm build
+          pnpm --filter @noname/electron exec tsx build.ts macos "${{ matrix.arch }}"
+          DMG="$(find output -maxdepth 1 -name '*.dmg' | head -n 1)"
+          test -n "$DMG"
+          mkdir -p release
+          cp "$DMG" "release/noname.${VER}.mac-${{ matrix.arch }}.dmg"
+
+      - name: Preserve macOS artifact for manifest aggregation
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-macos-${{ matrix.arch }}
+          path: release/*.dmg
+          if-no-files-found: error
+
+  release-metadata:
+    name: Aggregate Desktop Release Metadata
+    needs: [build-installer, build-macos]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v5
+        with:
+          version: 10
+          run_install: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Download immutable desktop artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: desktop-*
+          path: desktop
+          merge-multiple: true
+
+      - name: Generate manifest from downloaded files
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/"
+          pnpm tsx scripts/releaseManifest.ts "$VER" "$BASE" desktop/release-manifest.json \
+            "windows:x64:desktop/noname.Setup.${VER}.exe" \
+            "macos:x64:desktop/noname.${VER}.mac-x64.dmg" \
+            "macos:arm64:desktop/noname.${VER}.mac-arm64.dmg"
+
+      - name: Upload macOS installers and release manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release upload "$GITHUB_REF_NAME" desktop/*.dmg desktop/release-manifest.json --clobber
+
   release:
     name: Release Version
     runs-on: ubuntu-latest
     needs:
       - build-packages
       - build-installer
+      - build-macos
+      - release-metadata
       - build-android
     permissions:
       contents: write
@@ -286,6 +420,8 @@ jobs:
       - create-release
       - build-packages
       - build-installer
+      - build-macos
+      - release-metadata
       - build-android
       - release
     runs-on: ubuntu-latest

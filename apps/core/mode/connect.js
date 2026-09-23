@@ -1,4 +1,5 @@
 import { lib, game, ui, get, ai, _status } from "noname";
+import { defaultOnlineServer, parseLegacyOnlineInvite, parseOnlineInvite } from "@/util/online.js";
 export const type = "mode";
 /**
  * @type { () => importModeConfig }
@@ -49,7 +50,7 @@ export default () => {
 				node.style.left = "calc(50% - 210px)";
 				node.style.top = "calc(50% - 20px)";
 				node.style.whiteSpace = "nowrap";
-				node.textContent = lib.config.last_ip || lib.hallURL;
+				node.textContent = lib.config.last_ip || defaultOnlineServer(location);
 				node.contentEditable = true;
 				node.style.webkitUserSelect = "text";
 				node.style.textAlign = "center";
@@ -152,27 +153,37 @@ export default () => {
 					},
 					220
 				);
+				const joinFromInvitation = (text, automatic = false) => {
+					const invitation = parseOnlineInvite(text) || parseLegacyOnlineInvite(text);
+					if (!invitation) return false;
+					const target = invitation.siteUrl || invitation.serverUrl;
+					const message = `是否连接 ${target} 并加入房间 ${invitation.roomId}？${invitation.requiresPassword ? "\n如房间设有密码，将在加入时另行询问。" : ""}`;
+					if (!automatic && !confirm(message)) return true;
+					node.textContent = invitation.serverUrl;
+					game.roomId = invitation.roomId;
+					game.roomIdServer = true;
+					game.modernRoomInvite = true;
+					event.textnode.textContent = "正在连接...";
+					game.saveConfig("last_ip", invitation.serverUrl);
+					game.connect(invitation.serverUrl, success => {
+						if (!success && event.textnode) {
+							alert("邀请链接连接失败");
+							event.textnode.textContent = "输入联机地址";
+						}
+					});
+					return true;
+				};
+
+				const pageInvitation = parseOnlineInvite(location.href);
+				if (pageInvitation && confirm(`是否加入房间 ${pageInvitation.roomId}？\n服务器：${pageInvitation.siteUrl}\n密码将在需要时另行询问。`)) {
+					joinFromInvitation(location.href, true);
+				}
+
 				if (get.config("read_clipboard", "connect")) {
 					var ced = false;
 					var read = text => {
 						try {
-							var text2 = text.split("\n")[2];
-							var ip = text2.slice(5);
-							if (ip.length > 0 && text2.startsWith("联机地址:") && (ced || confirm("是否根据剪贴板的邀请链接以进入联机地址和房间？"))) {
-								node.innerHTML = ip;
-								event.textnode.innerHTML = "正在连接...";
-								clearTimeout(event.timeout);
-								game.saveConfig("last_ip", node.innerHTML);
-								game.connect(node.innerHTML, function (success) {
-									if (!success && event.textnode) {
-										alert("邀请链接解析失败");
-										event.textnode.innerHTML = "输入联机地址";
-									}
-									if (success) {
-										_status.read_clipboard_text = text;
-									}
-								});
-							}
+							if (joinFromInvitation(text, ced)) _status.read_clipboard_text = text;
 						} catch (e) {
 							console.log(e);
 						}

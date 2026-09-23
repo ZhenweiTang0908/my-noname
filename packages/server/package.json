@@ -15,9 +15,12 @@
     "scripts": {
         "build": "tsup",
         "dev": "tsx src/cli.ts",
-        "lint": "pnpm eslint src/**"
+        "lint": "pnpm eslint src/** test/**",
+        "test": "tsx --test test/**/*.test.ts",
+        "test:load": "tsx scripts/loadBaseline.ts"
     },
     "dependencies": {
+        "@noname/protocol": "workspace:*",
         "ws": "^8.19.0"
     },
     "devDependencies": {
