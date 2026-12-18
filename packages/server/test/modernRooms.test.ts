@@ -85,7 +85,13 @@ describe("server-authoritative modern rooms", () => {
 		rooms.setReady(player, true);
 		rooms.prepareStart(owner, "old", 1_000);
 		assert.equal(rooms.prepareStart(owner, "new", 20_000).snapshot?.state, "start-pending");
-		assert.equal(rooms.disconnect(owner.connectionId)?.state, "closed");
+		const closed = rooms.disconnect(owner.connectionId);
+		assert.equal(closed?.state, "closed");
+
+		// 房主离开后必须释放房间号与座位绑定，否则同一玩家的房间号会被永久占用。
+		rooms.discard(closed!.roomId);
+		assert.ok((await rooms.create(owner, { roomId: "lifecycle", nickname: "owner" })).seatId);
+		assert.ok((await rooms.create(player, { roomId: "another", nickname: "player" })).seatId);
 	});
 
 	test("rotates scoped recovery credentials and replaces an older connection", async () => {

@@ -623,7 +623,11 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
 		client.on("close", () => {
 			clearClientTimers(client);
 			const modernSnapshot = modernRooms.disconnect(client.wsid);
-			if (modernSnapshot) broadcastModernRoom(modernSnapshot);
+			if (modernSnapshot) {
+				broadcastModernRoom(modernSnapshot);
+				// 房主离开后房间即结束：先让房内客户端收到 closed 快照，再释放房间号。
+				if (modernSnapshot.state === "closed") modernRooms.discard(modernSnapshot.roomId);
+			}
 
 			// remove rooms owned by this client
 			rooms.forEach((room, key) => {

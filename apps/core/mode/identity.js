@@ -1,5 +1,4 @@
 import { lib, game, ui, get, ai, _status } from "noname";
-import html from "dedent";
 
 export const type = "mode";
 
@@ -153,7 +152,8 @@ export default {
 
 				clear();
 				ui.create.dialog("如果还有问题，欢迎来到无名杀仓库交流");
-				ui.dialog.add(html`
+				// 这里不能用模块作用域的标签函数：本函数会被 StepCompiler 重新编译，访问不到导入。
+				ui.dialog.add(`
 					<div class="text center">
 						无名杀仓库地址: https://github.com/libnoname/noname
 						<br />

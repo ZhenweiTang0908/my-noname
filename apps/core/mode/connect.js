@@ -1,5 +1,4 @@
 import { lib, game, ui, get, ai, _status } from "noname";
-import { defaultOnlineServer, parseLegacyOnlineInvite, parseOnlineInvite } from "@/util/online.js";
 export const type = "mode";
 /**
  * @type { () => importModeConfig }
@@ -50,7 +49,9 @@ export default () => {
 				node.style.left = "calc(50% - 210px)";
 				node.style.top = "calc(50% - 20px)";
 				node.style.whiteSpace = "nowrap";
-				node.textContent = lib.config.last_ip || defaultOnlineServer(location);
+				// 注意：本函数是经 StepCompiler 重新编译的步骤，访问不到模块作用域的导入，
+				// 联机工具统一通过被注入的 lib.online 调用。
+				node.textContent = lib.config.last_ip || lib.online.defaultOnlineServer(location);
 				node.contentEditable = true;
 				node.style.webkitUserSelect = "text";
 				node.style.textAlign = "center";
@@ -154,7 +155,7 @@ export default () => {
 					220
 				);
 				const joinFromInvitation = (text, automatic = false) => {
-					const invitation = parseOnlineInvite(text) || parseLegacyOnlineInvite(text);
+					const invitation = lib.online.parseOnlineInvite(text) || lib.online.parseLegacyOnlineInvite(text);
 					if (!invitation) return false;
 					const target = invitation.siteUrl || invitation.serverUrl;
 					const message = `是否连接 ${target} 并加入房间 ${invitation.roomId}？${invitation.requiresPassword ? "\n如房间设有密码，将在加入时另行询问。" : ""}`;
@@ -174,42 +175,27 @@ export default () => {
 					return true;
 				};
 
-				const pageInvitation = parseOnlineInvite(location.href);
+				const pageInvitation = lib.online.parseOnlineInvite(location.href);
 				if (pageInvitation && confirm(`是否加入房间 ${pageInvitation.roomId}？\n服务器：${pageInvitation.siteUrl}\n密码将在需要时另行询问。`)) {
 					joinFromInvitation(location.href, true);
 				}
 
 				if (get.config("read_clipboard", "connect")) {
-					var ced = false;
 					var read = text => {
 						try {
-							if (joinFromInvitation(text, ced)) _status.read_clipboard_text = text;
+							if (joinFromInvitation(text)) _status.read_clipboard_text = text;
 						} catch (e) {
 							console.log(e);
 						}
 					};
 					window.focus();
-					if (navigator.clipboard && lib.node) {
+					// 浏览器与桌面端统一使用 Clipboard API；没有权限或非安全上下文时静默跳过，
+					// 避免进入联机页时用 confirm/prompt 阻塞界面。
+					if (navigator.clipboard) {
 						navigator.clipboard
 							.readText()
 							.then(read)
 							.catch(_ => {});
-					} else {
-						var input = ui.create.node("textarea", ui.window, { opacity: "0" });
-						input.select();
-						var result = document.execCommand("paste");
-						input.blur();
-						ui.window.removeChild(input);
-						if (result || input.value.length > 0) {
-							read(input.value);
-						} else if (confirm("是否输入邀请链接以进入联机地址和房间？")) {
-							ced = true;
-							game.prompt("请输入邀请链接", text => {
-								if (typeof text === "string" && text.length > 0) {
-									read(text);
-								}
-							});
-						}
 					}
 				}
 				lib.init.onfree();

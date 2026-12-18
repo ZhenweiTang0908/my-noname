@@ -18,6 +18,7 @@ import { updateURLs } from "./update-urls.js";
 import { defaultHooks } from "./hooks/index.js";
 import { security, ErrorManager } from "@/util/sandbox.js";
 import { assetURL, userAgentLowerCase, GeneratorFunction, AsyncFunction, characterDefaultPicturePath } from "@/util/index.js";
+import { createOnlineInvite, defaultOnlineServer, normalizeOnlineServer, parseLegacyOnlineInvite, parseOnlineInvite } from "@/util/online.js";
 
 import { defaultSplashs } from "@/init/onload/index.js";
 import dedent from "dedent";
@@ -35,6 +36,11 @@ export class Library {
 	updateURL = updateURLs.github;
 	mirrorURL = updateURLs.coding;
 	hallURL = "";
+	/**
+	 * 联机工具函数。模式的 start 步骤会经 StepCompiler 重新编译，模块作用域的导入在其中不可见，
+	 * 因此统一挂载到会被注入步骤作用域的 lib 上供步骤代码调用。
+	 */
+	online = { createOnlineInvite, defaultOnlineServer, normalizeOnlineServer, parseLegacyOnlineInvite, parseOnlineInvite };
 	assetURL = assetURL;
 	userAgent = userAgentLowerCase;
 	characterDefaultPicturePath = characterDefaultPicturePath;
@@ -10743,7 +10749,15 @@ export class Library {
 					if (message && !Array.isArray(message) && typeof message.type === "string") {
 						if (message.type === "welcome") {
 							_status.onlineProtocol = message.payload?.protocol;
+							// 现代服务器：建房走 room.create（菜单的「启」按钮按此标记选择分支）。
+							game.modernServer = true;
 							game.sendOnline("room.list");
+							// 大厅房间列表只在连接时拉取一次，服务端也只在房间内广播快照；
+							// 未进房时定时刷新，否则后建的房间不会出现在列表里。
+							clearInterval(game.lobbyRefreshTimer);
+							game.lobbyRefreshTimer = setInterval(() => {
+								if (!game.modernRoomSnapshot) game.sendOnline("room.list");
+							}, 4000);
 							return;
 						}
 						if (message.type === "error") {
@@ -10756,7 +10770,7 @@ export class Library {
 								);
 							} else if (code === "authentication_failed") {
 								alert("房间密码或恢复身份无效");
-							} else if (code === "handshake_required" || code === "invalid_message") {
+							} else if (code === "handshake_required" || code === "invalid_message" || code === "invalid_state") {
 								console.warn("联机消息被服务器拒绝：", message.payload?.message);
 							} else if (code) {
 								alert(`联机操作失败：${message.payload?.message ?? code}`);
@@ -10777,6 +10791,7 @@ export class Library {
 						}
 						const snapshot = roomPayload.snapshot || (message.type === "room.snapshot" ? roomPayload : null);
 						if (snapshot?.roomId) {
+							clearInterval(game.lobbyRefreshTimer);
 							game.modernRoomSnapshot = snapshot;
 							game.roomId = snapshot.roomId;
 							if (roomPayload.seatId) game.modernSeatId = roomPayload.seatId;
@@ -10871,6 +10886,7 @@ export class Library {
 				if (this._nocallback) {
 					return;
 				}
+				clearInterval(game.lobbyRefreshTimer);
 				if (_status.connectCallback) {
 					_status.connectCallback(false);
 					delete _status.connectCallback;
@@ -10882,6 +10898,7 @@ export class Library {
 				if (this._nocallback) {
 					return;
 				}
+				clearInterval(game.lobbyRefreshTimer);
 				if (_status.connectCallback) {
 					_status.connectCallback(false);
 					delete _status.connectCallback;
@@ -13207,26 +13224,13 @@ export class Library {
 							read(_status.read_clipboard_text);
 						} else {
 							window.focus();
-							if (navigator.clipboard && lib.node) {
+							// 浏览器与桌面端统一使用 Clipboard API；读不到剪贴板时静默跳过，
+							// 不再用 confirm/prompt 阻塞联机大厅。
+							if (navigator.clipboard) {
 								navigator.clipboard
 									.readText()
 									.then(read)
 									.catch(_ => {});
-							} else {
-								var input = ui.create.node("textarea", ui.window, { opacity: "0" });
-								input.select();
-								var result = document.execCommand("paste");
-								input.blur();
-								ui.window.removeChild(input);
-								if (result || input.value.length > 0) {
-									read(input.value);
-								} else if (confirm("是否输入邀请链接以加入房间？")) {
-									game.prompt("请输入邀请链接", text => {
-										if (typeof text === "string" && text.length > 0) {
-											read(text);
-										}
-									});
-								}
 							}
 						}
 					}

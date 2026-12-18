@@ -505,6 +505,20 @@ export class ModernRoomService {
 		return room ? [...room.seats.values()].flatMap(seat => (seat.connectionId ? [seat.connectionId] : [])) : [];
 	}
 
+	/**
+	 * Drop a room the owner has left. The closed snapshot must be broadcast first so the remaining
+	 * clients learn why the room ended; afterwards the room id must be released, otherwise the same
+	 * player could never create a room again.
+	 */
+	discard(roomId: string): void {
+		const room = this.#rooms.get(roomId);
+		if (!room) return;
+		for (const seat of room.seats.values()) {
+			if (seat.connectionId) this.#seatByConnection.delete(seat.connectionId);
+		}
+		this.#rooms.delete(roomId);
+	}
+
 	ownerConnectionId(roomId: string): string | undefined {
 		const room = this.#rooms.get(roomId);
 		return room?.seats.get(room.ownerSeatId)?.connectionId ?? undefined;

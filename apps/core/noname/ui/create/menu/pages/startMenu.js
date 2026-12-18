@@ -55,7 +55,7 @@ export const startMenu = function (connectMenu) {
 					}
 				} else if (_status.enteringroom || _status.creatingroom) {
 					lib.configOL.mode = active.mode;
-					if (_status.enteringroomserver) {
+					if (_status.enteringroomserver || (_status.creatingroom && game.modernServer)) {
 						game.saveConfig("connect_mode", lib.configOL.mode);
 
 						var config = {};
